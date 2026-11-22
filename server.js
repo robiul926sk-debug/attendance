@@ -354,7 +354,14 @@ app.post('/api/register', async (req, res) => {
 app.get('/api/users/:uid/:collectionName', async (req, res) => {
   try {
     const Model = getDynamicModel(req.params.collectionName);
-    const filter = { schoolId: req.params.uid, ...req.query };
+    const { minTimestamp, ...restQuery } = req.query;
+    const filter = { schoolId: req.params.uid, ...restQuery };
+
+    // 🟢 ম্যাজিক ফিক্স: 48 ঘণ্টার minTimestamp ফিল্টারকে সঠিকভাবে MongoDB-তে অ্যাপ্লাই করা
+    if (minTimestamp) {
+      filter.timestamp = { $gte: Number(minTimestamp) };
+    }
+
     const data = await Model.find(filter);
     
     const formattedData = data.map(d => {
@@ -716,6 +723,10 @@ app.delete('/api/developer_feedbacks/:id', async (req, res) => {
 setInterval(async () => {
   try {
     const now = Date.now();
+
+    // 🟢 ৪৮ ঘণ্টার পুরনো লাইভ চ্যাট অটোমেটিক ডিলিট
+    const fortyEightHoursAgo = now - (48 * 60 * 60 * 1000);
+    await getDynamicModel('chats').deleteMany({ timestamp: { $lte: fortyEightHoursAgo } });
     
     const schoolsToDelete = await School.find({
       status: 'pending_deletion',
@@ -873,6 +884,10 @@ app.get('/api/users/:uid/subscription_payment', async (req, res) => {
 setInterval(async () => {
   try {
     const now = Date.now();
+
+    // 🟢 ৪৮ ঘণ্টার পুরনো লাইভ চ্যাট অটোমেটিক ডিলিট
+    const fortyEightHoursAgo = now - (48 * 60 * 60 * 1000);
+    await getDynamicModel('chats').deleteMany({ timestamp: { $lte: fortyEightHoursAgo } });
     const threeDaysMs = 3 * 24 * 60 * 60 * 1000;
 
     // 1. Subscription Expiry Check (3 Days Warning for Admins)
