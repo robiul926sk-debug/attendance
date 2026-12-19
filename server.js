@@ -33,9 +33,13 @@ try {
     serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
   } else {
     // নিজের পিসিতে server.js-এর পাশেই service-account.json রাখলে অটো লোড হবে
-    const saPath = path.join(__dirname, 'service-account.json');
-    if (fs.existsSync(saPath)) {
-      serviceAccount = require(saPath);
+    const possiblePaths = [
+      path.join(__dirname, 'service-account.json'),
+      '/etc/secrets/service-account.json',
+    ];
+    const foundPath = possiblePaths.find((p) => fs.existsSync(p));
+    if (foundPath) {
+      serviceAccount = JSON.parse(fs.readFileSync(foundPath, 'utf8'));
     }
   }
 
