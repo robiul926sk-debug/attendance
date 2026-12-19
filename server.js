@@ -136,13 +136,24 @@ io.on('connection', (socket) => {
   socket.on('join_room', handleJoinRoom);
   socket.on('joinRoom', handleJoinRoom);
 
-  // স্কুল লাইভ সিঙ্ক (String এবং Object দুটোই সাপোর্ট করবে)
-  socket.on('join_school_room', (payload) => {
-    const schoolId = typeof payload === 'string' ? payload : payload?.schoolId;
-    const userId = typeof payload === 'object' ? payload?.userId : null;
+  // স্কুল লাইভ সিঙ্ক (পুরনো আইডি নিয়ে কানেক্ট করলেও অটো নতুন আইডি পুশ করবে)
+  socket.on('join_school_room', async (payload) => {
+    let schoolId = typeof payload === 'string' ? payload : payload?.schoolId;
+    let userId = typeof payload === 'object' ? payload?.userId : null;
     const role = typeof payload === 'object' ? payload?.role : null;
 
-    if (schoolId) socket.join(String(schoolId));
+    if (schoolId) {
+      try {
+        const redirect = await getDynamicModel('uid_redirects').findOne({ oldUid: String(schoolId) });
+        if (redirect && redirect.newUid && redirect.newUid !== String(schoolId)) {
+          const oldId = String(schoolId);
+          schoolId = String(redirect.newUid);
+          if (userId && String(userId) === oldId) userId = schoolId;
+          socket.emit('uid_changed', { oldUid: oldId, newUid: schoolId });
+        }
+      } catch (_) {}
+      socket.join(String(schoolId));
+    }
     if (userId) socket.join(String(userId));
     if (role === 'admin' && schoolId) socket.join(`${schoolId}_admin`);
 
@@ -272,6 +283,66 @@ app.get('/api/developer/status', authGuard, (req, res) => {
     },
     timestamp: Date.now(),
   });
+});
+
+// 🟢 সুপার অ্যাডমিন ফিল্টারের জন্য সব স্কুলের Student, Teacher, Total Spent ও Failed Count একসাথে
+app.get('/api/developer/admin-stats', authGuard, async (req, res) => {
+  try {
+    const [studentAgg, teacherAgg, payments] = await Promise.all([
+      Student.aggregate([
+        { $match: { isDeleted: { $ne: true }, name: { $type: 'string', $regex: /\S/ } } },
+        { $group: { _id: '$schoolId', count: { $sum: 1 } } },
+      ]),
+      Teacher.aggregate([
+        { $match: { isDeleted: { $ne: true }, name: { $type: 'string', $regex: /\S/ } } },
+        { $group: { _id: '$schoolId', count: { $sum: 1 } } },
+      ]),
+      getDynamicModel('subscription_payments')
+        .find({}, { schoolId: 1, status: 1, amount: 1, paidAmount: 1 })
+        .lean(),
+    ]);
+
+    const stats = {};
+    const ensureSchool = (sid) => {
+      const key = String(sid || '').trim();
+      if (!key) return null;
+      if (!stats[key]) {
+        stats[key] = { studentCount: 0, teacherCount: 0, totalSpent: 0, successCount: 0, failedCount: 0 };
+      }
+      return stats[key];
+    };
+
+    for (const s of studentAgg) {
+      const entry = ensureSchool(s._id);
+      if (entry) entry.studentCount = s.count || 0;
+    }
+
+    for (const t of teacherAgg) {
+      const entry = ensureSchool(t._id);
+      if (entry) entry.teacherCount = t.count || 0;
+    }
+
+    for (const p of payments) {
+      const entry = ensureSchool(p.schoolId);
+      if (!entry) continue;
+      const st = String(p.status ?? 'success').toLowerCase().trim();
+      const rawAmt = String(p.amount ?? p.paidAmount ?? '0').replace(/[^0-9.-]/g, '');
+      const amt = parseFloat(rawAmt) || 0;
+
+      if (st.includes('fail') || st.includes('cancel') || st.includes('reject') || st.includes('error')) {
+        entry.failedCount += 1;
+      } else if (st.includes('pend') || st.includes('init') || st.includes('create')) {
+        // pending
+      } else {
+        entry.successCount += 1;
+        entry.totalSpent += amt;
+      }
+    }
+
+    res.status(200).json(stats);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 app.get('/api/developer_settings/global', async (req, res) => {
@@ -474,7 +545,101 @@ app.patch('/api/users/:uid', authGuard, async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 });
+// 🟢 বন্ধ থাকা ফোনের জন্য অটো-আইডি চেক API (অ্যাপ খুললেই কল হবে)
+app.get('/api/resolve-uid/:uid', async (req, res) => {
+  try {
+    const requestedUid = String(req.params.uid || '').trim();
+    if (!requestedUid) return res.json({ changed: false, uid: requestedUid });
 
+    const UidRedirect = getDynamicModel('uid_redirects');
+    const redirect = await UidRedirect.findOne({ oldUid: requestedUid });
+    if (redirect && redirect.newUid && redirect.newUid !== requestedUid) {
+      return res.status(200).json({ changed: true, oldUid: requestedUid, newUid: redirect.newUid });
+    }
+    return res.status(200).json({ changed: false, uid: requestedUid });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 🟢 ডেভেলপার প্যানেল থেকে User ID পরিবর্তন (সবার ফোনে ফোর্স অটো-আপডেট সহ)
+app.post('/api/developer/change-uid', authGuard, async (req, res) => {
+  try {
+    const oldUid = String(req.body.oldUid || '').trim();
+    const newUid = String(req.body.newUid || '').trim();
+
+    if (!oldUid || !newUid) {
+      return res.status(400).json({ error: 'Both oldUid and newUid are required.' });
+    }
+    if (oldUid === newUid) {
+      return res.status(400).json({ error: 'New User ID must be different from the current ID.' });
+    }
+
+    const existingTarget = await School.findOne({ uid: newUid });
+    if (existingTarget) {
+      return res.status(409).json({ error: 'This User ID already exists! Choose another ID.' });
+    }
+
+    const currentSchool = await School.findOne({ uid: oldUid });
+    if (!currentSchool) {
+      return res.status(404).json({ error: 'Account not found.' });
+    }
+
+    const updatedSchool = await School.findOneAndUpdate(
+      { _id: currentSchool._id },
+      { $set: { uid: newUid } },
+      { new: true }
+    );
+
+    // ১. পুরো ডেটাবেসের সব কালেকশনে schoolId মাইগ্রেট
+    const collections = await mongoose.connection.db.listCollections().toArray();
+    for (const colInfo of collections) {
+      const colName = colInfo.name;
+      if (colName === 'School' || colName === 'uid_redirects' || colName.startsWith('system.')) continue;
+      const col = mongoose.connection.db.collection(colName);
+      await col.updateMany({ schoolId: oldUid }, { $set: { schoolId: newUid } });
+      if (colName === 'developer_feedbacks') {
+        await col.updateMany({ uid: oldUid }, { $set: { uid: newUid } });
+        await col.updateMany({ senderId: oldUid }, { $set: { senderId: newUid } });
+      }
+      if (colName === 'active_rooms') {
+        await col.updateMany({ hostId: oldUid }, { $set: { hostId: newUid } });
+      }
+    }
+
+    // ২. অফলাইন ফোনের জন্য রিডাইরেক্ট ম্যাপ সেভ (একাধিকবার আইডি বদলালেও চেইন ঠিক থাকবে)
+    const UidRedirect = getDynamicModel('uid_redirects');
+    await UidRedirect.updateMany({ newUid: oldUid }, { $set: { newUid, updatedAt: Date.now() } });
+    await UidRedirect.deleteMany({ oldUid: newUid });
+    await UidRedirect.findOneAndUpdate(
+      { oldUid },
+      { $set: { oldUid, newUid, updatedAt: Date.now() } },
+      { upsert: true }
+    );
+
+    // ৩. অনলাইন ইউজার ম্যাপ আপডেট
+    for (const [sockId, info] of onlineUsers.entries()) {
+      if (info.schoolId === oldUid) {
+        info.schoolId = newUid;
+        if (info.userId === oldUid) info.userId = newUid;
+        onlineUsers.set(sockId, info);
+      }
+    }
+
+    // ৪. চালু থাকা প্রতিটি ফোনে ফোর্স সিগন্যাল পাঠিয়ে নতুন রুমে শিফট করা
+    io.to(oldUid).emit('uid_changed', { oldUid, newUid });
+    io.to(oldUid).emit('data_updated', { type: 'uid_changed', oldUid, newUid });
+    io.in(oldUid).socketsJoin(newUid);
+    io.in(oldUid).socketsLeave(oldUid);
+    io.in(`${oldUid}_admin`).socketsJoin(`${newUid}_admin`);
+    io.in(`${oldUid}_admin`).socketsLeave(`${oldUid}_admin`);
+    io.emit('data_updated', { type: 'school_data' });
+
+    res.status(200).json({ success: true, oldUid, newUid, data: updatedSchool });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 // 🟢 মিসিং রাউট ফিক্স: ৭ দিন পর পুরো স্কুল ডিলিট করার API
 app.delete('/api/users/:uid', authGuard, async (req, res) => {
   try {
