@@ -13,12 +13,12 @@ const path = require('path');
 // ==========================================
 // 🟢 0. Environment & Security Config
 // ==========================================
-const MONGO_URI =
-  process.env.MONGO_URI ||
-  'mongodb+srv://YOUR_USERNAME:YOUR_NEW_PASSWORD@cluster0.axgj0zh.mongodb.net/greenland_school_db?appName=Cluster0';
+const MONGO_URI = (process.env.MONGO_URI || '').trim().replace(/^['"]|['"]$/g, '');
+console.log('🔍 MONGO_URI Loaded:', MONGO_URI ? 'YES ✅' : 'MISSING ❌');
 const JWT_SECRET = process.env.JWT_SECRET || 'greenland_super_secret_jwt_key_change_me';
-const DEV_ID = process.env.DEV_ID || 'b';
-const DEV_PASS = process.env.DEV_PASS || '1';
+const DEV_ID = (process.env.DEV_ID || '').trim();
+const DEV_PASS = (process.env.DEV_PASS || process.env.DEV_PASSWORD || '').trim();
+console.log('🔐 Developer Auth Loaded from .env:', DEV_ID && DEV_PASS ? 'YES ✅' : 'MISSING ❌');
 // সব Flutter পার্ট আপডেট হয়ে গেলে .env ফাইলে ENFORCE_JWT=true করে দেবেন
 const ENFORCE_JWT = process.env.ENFORCE_JWT === 'true';
 
@@ -122,6 +122,7 @@ function authGuard(req, res, next) {
 const io = new Server(server, {
   cors: { origin: '*', methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE'] },
 });
+const onlineUsers = new Map();
 
 io.on('connection', (socket) => {
   console.log('🔵 New User Connected to Socket:', socket.id);
@@ -144,6 +145,16 @@ io.on('connection', (socket) => {
     if (schoolId) socket.join(String(schoolId));
     if (userId) socket.join(String(userId));
     if (role === 'admin' && schoolId) socket.join(`${schoolId}_admin`);
+
+    if (schoolId && role) {
+      onlineUsers.set(socket.id, {
+        schoolId: String(schoolId),
+        userId: String(userId || schoolId),
+        role: String(role).toLowerCase(),
+        connectedAt: Date.now(),
+      });
+      School.updateOne({ uid: String(schoolId) }, { $set: { lastOnline: Date.now() } }).catch(() => {});
+    }
     console.log(`User joined school room: ${schoolId} (${userId || 'anon'})`);
   });
 
@@ -154,6 +165,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('disconnect', () => {
+    onlineUsers.delete(socket.id);
     console.log('🔴 User Disconnected:', socket.id);
   });
 });
@@ -222,11 +234,42 @@ const DeveloperSettings = getDynamicModel('developer_settings');
 
 app.post('/api/developer/login', (req, res) => {
   const { devId, password } = req.body;
-  if (devId === DEV_ID && password === DEV_PASS) {
-    const token = jwt.sign({ role: 'super_admin', devId }, JWT_SECRET, { expiresIn: '12h' });
+  if (!DEV_ID || !DEV_PASS) {
+    return res.status(500).json({ success: false, error: 'Developer credentials missing in server .env!' });
+  }
+  if (String(devId || '').trim() === DEV_ID && String(password || '').trim() === DEV_PASS) {
+    const token = jwt.sign({ role: 'super_admin', devId: DEV_ID }, JWT_SECRET, { expiresIn: '12h' });
     return res.status(200).json({ success: true, token });
   }
   return res.status(401).json({ success: false, error: 'Invalid Developer Credentials!' });
+});
+
+app.get('/api/developer/status', authGuard, (req, res) => {
+  let admins = 0, teachers = 0, students = 0;
+  const uniqueUsers = new Set();
+
+  for (const u of onlineUsers.values()) {
+    const key = `${u.schoolId || ''}_${u.role || ''}_${u.userId || ''}`;
+    if (uniqueUsers.has(key)) continue;
+    uniqueUsers.add(key);
+
+    if (u.role === 'admin') admins++;
+    else if (u.role === 'teacher') teachers++;
+    else if (u.role === 'student') students++;
+  }
+
+  res.status(200).json({
+    server: 'Online',
+    dbConnected: mongoose.connection.readyState === 1,
+    uptimeSeconds: Math.floor(process.uptime()),
+    onlineUsers: {
+      total: admins + teachers + students,
+      admins,
+      teachers,
+      students,
+    },
+    timestamp: Date.now(),
+  });
 });
 
 app.get('/api/developer_settings/global', async (req, res) => {
@@ -277,9 +320,27 @@ app.get('/api/settings', authGuard, async (req, res) => {
 // ==========================================
 // 🟢 8. ADMIN & USER MANAGEMENT
 // ==========================================
+async function autoUnblockIfExpired(schoolDoc) {
+  if (!schoolDoc || schoolDoc.isBlocked !== true) return schoolDoc;
+  const until = Number(schoolDoc.suspendUntil || 0);
+  if (until > 0 && Date.now() >= until) {
+    await School.updateOne(
+      { _id: schoolDoc._id },
+      { $set: { isBlocked: false }, $unset: { suspendUntil: '', suspendReason: '' } }
+    );
+    schoolDoc.isBlocked = false;
+    schoolDoc.suspendUntil = undefined;
+    schoolDoc.suspendReason = undefined;
+  }
+  return schoolDoc;
+}
+
 app.get('/api/users', authGuard, async (req, res) => {
   try {
     const users = await School.find(req.query);
+    for (let u of users) {
+      await autoUnblockIfExpired(u);
+    }
     res.status(200).json(users);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -293,6 +354,7 @@ app.get('/api/users/:uid', async (req, res) => {
       school = await School.findById(req.params.uid);
     }
     if (school) {
+      await autoUnblockIfExpired(school);
       res.status(200).json(school);
     } else {
       res.status(404).json({ message: 'User not found' });
