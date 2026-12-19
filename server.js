@@ -326,11 +326,13 @@ async function autoUnblockIfExpired(schoolDoc) {
   if (until > 0 && Date.now() >= until) {
     await School.updateOne(
       { _id: schoolDoc._id },
-      { $set: { isBlocked: false }, $unset: { suspendUntil: '', suspendReason: '' } }
+      { $set: { isBlocked: false, status: 'active' }, $unset: { suspendUntil: '', suspendReason: '', blockScope: '' } }
     );
     schoolDoc.isBlocked = false;
+    schoolDoc.status = 'active';
     schoolDoc.suspendUntil = undefined;
     schoolDoc.suspendReason = undefined;
+    schoolDoc.blockScope = undefined;
   }
   return schoolDoc;
 }
