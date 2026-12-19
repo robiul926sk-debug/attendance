@@ -146,14 +146,16 @@ io.on('connection', (socket) => {
     if (userId) socket.join(String(userId));
     if (role === 'admin' && schoolId) socket.join(`${schoolId}_admin`);
 
-    if (schoolId && role) {
-      onlineUsers.set(socket.id, {
-        schoolId: String(schoolId),
-        userId: String(userId || schoolId),
-        role: String(role).toLowerCase(),
-        connectedAt: Date.now(),
-      });
+    if (schoolId) {
       School.updateOne({ uid: String(schoolId) }, { $set: { lastOnline: Date.now() } }).catch(() => {});
+      if (role) {
+        onlineUsers.set(socket.id, {
+          schoolId: String(schoolId),
+          userId: String(userId || schoolId),
+          role: String(role).toLowerCase(),
+          connectedAt: Date.now(),
+        });
+      }
     }
     console.log(`User joined school room: ${schoolId} (${userId || 'anon'})`);
   });
@@ -429,6 +431,9 @@ app.put('/api/users/:uid', authGuard, async (req, res) => {
 
 app.patch('/api/users/:uid', authGuard, async (req, res) => {
   try {
+    const prevSchool = await School.findOne({ uid: req.params.uid });
+    const wasBlocked = prevSchool?.isBlocked === true || prevSchool?.status === 'blocked';
+
     let updateData = { ...req.body, uid: req.params.uid };
 
     if (updateData.end_date || updateData.currentPlan) {
@@ -455,9 +460,12 @@ app.patch('/api/users/:uid', authGuard, async (req, res) => {
     io.to(req.params.uid).emit('data_updated', { type: 'school_data' });
     io.emit('user_plan_updated', updated);
 
-    if (updateData.isBlocked === true) {
-      sendPushNotification(req.params.uid, 'Account Suspended 🚫', 'Your account has been suspended by the Super Admin.', 'alert');
-    } else if (updateData.isBlocked === false) {
+    if (updateData.isBlocked === true && !wasBlocked) {
+      const reasonMsg = updateData.suspendReason
+        ? `Your account has been suspended. Reason: ${updateData.suspendReason}`
+        : 'Your account has been suspended by the Super Admin.';
+      sendPushNotification(req.params.uid, 'Account Suspended 🚫', reasonMsg, 'alert');
+    } else if (updateData.isBlocked === false && wasBlocked) {
       sendPushNotification(req.params.uid, 'Account Unblocked ✅', 'Your account restrictions have been lifted.', 'alert');
     }
 
@@ -500,6 +508,12 @@ app.post('/api/login', async (req, res) => {
       const school = await School.findOne({ uid: userId });
       if (!school) return res.status(404).json({ error: 'Admin ID not found!' });
       if (password !== school.password) return res.status(400).json({ error: 'Invalid Password!' });
+
+      await autoUnblockIfExpired(school);
+      const nowMs = Date.now();
+      school.lastOnline = nowMs;
+      await School.updateOne({ _id: school._id }, { $set: { lastOnline: nowMs } });
+
       const token = jwt.sign({ role: 'admin', schoolId: school.uid, userId: school.uid }, JWT_SECRET, { expiresIn: '30d' });
       return res.json({ success: true, token, data: school });
     }
