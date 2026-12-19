@@ -976,6 +976,155 @@ app.get('/api/users/:uid/subscription_payment', authGuard, async (req, res) => {
   }
 });
 
+// 🎁 "Only For You" পপআপ ও কুপন হাবের জন্য সব অব্যবহৃত কুপন (Personal + Global + Unlocked Loyalty)
+app.get('/api/users/:uid/available-coupons', authGuard, async (req, res) => {
+  try {
+    const uid = String(req.params.uid || '').trim();
+    if (!uid) return res.status(200).json({ coupons: [], lockedMilestones: [], totalCount: 0, newCount: 0 });
+
+    const [myCoupons, globalSettings, school] = await Promise.all([
+      getDynamicModel('my_coupons').find({ schoolId: uid }).lean(),
+      DeveloperSettings.findOne({ docId: 'global' }).lean(),
+      School.findOne({ uid }).lean(),
+    ]);
+
+    const now = Date.now();
+    const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+    const toMs = (val) => {
+      if (val == null || val === '') return 0;
+      if (typeof val === 'number') return val;
+      const num = Number(val);
+      if (!Number.isNaN(num) && num > 0) return num;
+      const parsed = Date.parse(String(val));
+      return Number.isNaN(parsed) ? 0 : parsed;
+    };
+
+    const usedCodes = new Set();
+    for (const c of myCoupons) {
+      if (c && c.isUsed === true && c.code) {
+        usedCodes.add(String(c.code).trim().toUpperCase());
+      }
+    }
+
+    const userActiveDays = Number(school?.activeOnlineDays || 0) || 0;
+    const seenCodes = new Set();
+    const coupons = [];
+    const lockedMilestones = [];
+
+    const pushCoupon = ({ code, discount, targetPlan, expiresAt, generatedAt, source, title, isFlat }) => {
+      const cleanCode = String(code || '').trim().toUpperCase();
+      if (!cleanCode || usedCodes.has(cleanCode) || seenCodes.has(cleanCode)) return;
+
+      const expMs = toMs(expiresAt);
+      if (expMs > 0 && expMs <= now) return;
+
+      const genMs = toMs(generatedAt);
+      const isNew = genMs > 0 && (now - genMs) <= sevenDaysMs;
+
+      seenCodes.add(cleanCode);
+      coupons.push({
+        code: cleanCode,
+        discount: Number(discount) || 0,
+        isFlat: Boolean(isFlat),
+        targetPlan: String(targetPlan || 'All Plans'),
+        expiresAt: expMs > 0 ? expMs : null,
+        generatedAt: genMs > 0 ? genMs : null,
+        isNew,
+        source, // 'personal' | 'global' | 'loyalty'
+        title: String(title || ''),
+      });
+    };
+
+    // ১. নির্দিষ্ট অ্যাডমিনের পার্সোনাল / ডেভেলপার গিফট কুপন
+    for (const c of myCoupons) {
+      if (!c || c.isUsed === true || !c.code) continue;
+      const upper = String(c.code).trim().toUpperCase();
+      const isFlat = upper.startsWith('BR') || upper.startsWith('R') || c.discountType === 'flat';
+      pushCoupon({
+        code: upper,
+        discount: c.discount,
+        targetPlan: c.targetPlan,
+        expiresAt: c.expiresAt,
+        generatedAt: c.generatedAt || c.createdAt,
+        source: c.role === 'developer_gift' ? 'personal' : 'personal',
+        title: c.title || (c.role === 'developer_gift' ? 'Exclusive Gift For You' : 'Personal Coupon'),
+        isFlat,
+      });
+    }
+
+    // ২. নরমাল গ্লোবাল কুপন (যদি আগে ব্যবহার না করে থাকে)
+    if (globalSettings && Array.isArray(globalSettings.globalCoupons)) {
+      for (const gc of globalSettings.globalCoupons) {
+        if (!gc || gc.isActive === false || !gc.code) continue;
+        pushCoupon({
+          code: gc.code,
+          discount: gc.discount,
+          targetPlan: gc.targetPlan,
+          expiresAt: gc.expiresAt,
+          generatedAt: gc.generatedAt || gc.createdAt,
+          source: 'global',
+          title: gc.title || `${gc.discount || 0}% Mega Offer`,
+          isFlat: false,
+        });
+      }
+    }
+
+    // ৩. লয়্যালটি / মাইলস্টোন কুপন (যতগুলো আনলক হয়েছে ও ব্যবহার হয়নি)
+    if (globalSettings && Array.isArray(globalSettings.milestoneCoupons)) {
+      for (const mc of globalSettings.milestoneCoupons) {
+        if (!mc || mc.isActive === false || !mc.code) continue;
+        const cleanCode = String(mc.code).trim().toUpperCase();
+        if (usedCodes.has(cleanCode)) continue;
+
+        const reqDays = Number(mc.requiredDays || 0) || 0;
+        if (userActiveDays >= reqDays) {
+          pushCoupon({
+            code: cleanCode,
+            discount: mc.discount,
+            targetPlan: mc.targetPlan,
+            expiresAt: mc.expiresAt,
+            generatedAt: mc.generatedAt || mc.createdAt,
+            source: 'loyalty',
+            title: `Loyalty Reward (${reqDays} Days)`,
+            isFlat: false,
+          });
+        } else {
+          lockedMilestones.push({
+            code: cleanCode,
+            discount: Number(mc.discount) || 0,
+            targetPlan: String(mc.targetPlan || 'All Plans'),
+            requiredDays: reqDays,
+            daysLeft: Math.max(1, reqDays - userActiveDays),
+          });
+        }
+      }
+    }
+
+    // নতুন কুপনগুলো সবার ওপরে, তারপর পার্সোনাল, তারপর সবচেয়ে বড় ডিসকাউন্ট
+    coupons.sort((a, b) => {
+      if (a.isNew !== b.isNew) return a.isNew ? -1 : 1;
+      const gDiff = (b.generatedAt || 0) - (a.generatedAt || 0);
+      if (a.isNew && b.isNew && gDiff !== 0) return gDiff;
+      if (a.source === 'personal' && b.source !== 'personal') return -1;
+      if (b.source === 'personal' && a.source !== 'personal') return 1;
+      return (b.discount || 0) - (a.discount || 0);
+    });
+
+    const newCount = coupons.filter((c) => c.isNew).length;
+
+    res.status(200).json({
+      coupons,
+      lockedMilestones,
+      totalCount: coupons.length,
+      newCount,
+      userActiveDays,
+      serverTime: now,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // ==========================================
 // 🟢 13. Dynamic Firebase-like Routing Engine
 // ==========================================
