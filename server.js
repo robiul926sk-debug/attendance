@@ -951,15 +951,47 @@ app.delete('/api/users/:uid/wipe_session_data', authGuard, async (req, res) => {
 
 app.post('/api/users/:uid/subscription_payment', authGuard, async (req, res) => {
   try {
+    const uid = String(req.params.uid || '').trim();
     const Model = getDynamicModel('subscription_payments');
     const newPayment = new Model({
       ...req.body,
-      schoolId: req.params.uid,
+      schoolId: uid,
       timestamp: Date.now(),
       dateString: new Date().toISOString(),
     });
     await newPayment.save();
-    io.to(req.params.uid).emit('data_updated', { type: 'subscription_payments' });
+
+    // পেমেন্ট সফল হলে ব্যবহৃত কুপনটি শুধু এই স্কুলের জন্য Used মার্ক করা
+    const rawStatus = String(req.body?.status ?? 'success').toLowerCase().trim();
+    const isFailedOrPending =
+      rawStatus.includes('fail') ||
+      rawStatus.includes('cancel') ||
+      rawStatus.includes('reject') ||
+      rawStatus.includes('error') ||
+      rawStatus.includes('pend');
+    const usedCode = String(
+      req.body?.appliedCoupon || req.body?.couponCode || req.body?.coupon || ''
+    ).trim().toUpperCase();
+
+    if (!isFailedOrPending && usedCode) {
+      const CouponModel = getDynamicModel('my_coupons');
+      await CouponModel.findOneAndUpdate(
+        { schoolId: uid, $or: [{ code: usedCode }, { docId: usedCode }] },
+        {
+          $set: {
+            schoolId: uid,
+            docId: usedCode,
+            code: usedCode,
+            isUsed: true,
+            usedAt: Date.now(),
+          },
+        },
+        { upsert: true, new: true }
+      );
+      io.to(uid).emit('data_updated', { type: 'my_coupons' });
+    }
+
+    io.to(uid).emit('data_updated', { type: 'subscription_payments' });
     res.status(201).json({ success: true, id: newPayment._id.toString(), message: 'Subscription payment recorded.' });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1001,8 +1033,9 @@ app.get('/api/users/:uid/available-coupons', authGuard, async (req, res) => {
 
     const usedCodes = new Set();
     for (const c of myCoupons) {
-      if (c && c.isUsed === true && c.code) {
-        usedCodes.add(String(c.code).trim().toUpperCase());
+      if (c && c.isUsed === true) {
+        const usedKey = String(c.code || c.docId || '').trim().toUpperCase();
+        if (usedKey) usedCodes.add(usedKey);
       }
     }
 
@@ -1209,13 +1242,16 @@ app.route('/api/users/:uid/:collectionName/:docId')
         : { schoolId: req.params.uid, docId: req.params.docId };
 
       if (req.params.collectionName === 'my_coupons') {
-        query = { schoolId: req.params.uid, code: req.params.docId };
+        const cleanCode = String(req.body.code || req.params.docId || '').trim().toUpperCase();
+        query = { schoolId: req.params.uid, $or: [{ code: cleanCode }, { docId: cleanCode }] };
+        updateData.code = cleanCode;
+        updateData.docId = cleanCode;
       }
 
       const updated = await Model.findOneAndUpdate(query, { $set: updateData }, { new: true, upsert: true });
       io.to(req.params.uid).emit('data_updated', { type: req.params.collectionName });
 
-      if (req.params.collectionName === 'my_coupons' && req.body.code) {
+      if (req.params.collectionName === 'my_coupons' && req.body.code && req.body.isUsed !== true) {
         sendPushNotification(req.params.uid, 'Coupon Unlocked! 🎉', `You've successfully unlocked a ${req.body.discount}% discount coupon. Check your rewards!`, 'coupon_unlocked');
       }
 
@@ -1233,6 +1269,14 @@ app.route('/api/users/:uid/:collectionName/:docId')
       let query = isValidObjectId(req.params.docId)
         ? { _id: req.params.docId }
         : { schoolId: req.params.uid, docId: req.params.docId };
+
+      if (req.params.collectionName === 'my_coupons' && !isValidObjectId(req.params.docId)) {
+        const cleanCode = String(req.body.code || req.params.docId || '').trim().toUpperCase();
+        query = { schoolId: req.params.uid, $or: [{ docId: cleanCode }, { code: cleanCode }] };
+        updateQuery.$set.schoolId = req.params.uid;
+        updateQuery.$set.docId = cleanCode;
+        updateQuery.$set.code = cleanCode;
+      }
       let existingDoc = await Model.findOne(query);
 
       if (req.params.collectionName === 'call_requests') {
