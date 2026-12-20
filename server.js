@@ -970,7 +970,7 @@ app.post('/api/users/:uid/subscription_payment', authGuard, async (req, res) => 
       rawStatus.includes('error') ||
       rawStatus.includes('pend');
     const usedCode = String(
-      req.body?.appliedCoupon || req.body?.couponCode || req.body?.coupon || ''
+      req.body?.couponUsed || req.body?.appliedCoupon || req.body?.couponCode || req.body?.coupon || ''
     ).trim().toUpperCase();
 
     if (!isFailedOrPending && usedCode) {
