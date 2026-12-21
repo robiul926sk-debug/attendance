@@ -99,6 +99,9 @@ const isValidObjectId = (id) =>
 
 const app = express();
 const server = http.createServer(app);
+app.get('/ping', (req, res) => {
+  res.status(200).send('OK');
+});
 
 // ==========================================
 // 🟢 2. Middleware & Optional JWT Guard
